@@ -68,6 +68,7 @@ header("Content-Security-Policy: default-src 'self'; script-src 'self'; style-sr
   <style>
     .mobilizer-bar{display:none}
     body[data-portal-mode="mobilizer"] .mobilizer-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px;padding:10px 12px;border:1px solid #dfe4ee;border-radius:18px;background:#fff}
+    .mobilizer-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}
     .mobilizer-id{display:flex;min-width:0;align-items:center;gap:12px}
     .mobilizer-id-text{display:flex;min-width:0;flex-direction:column;align-items:flex-start;gap:3px}
     .mobilizer-id-text strong{font-size:15px}
@@ -133,7 +134,8 @@ header("Content-Security-Policy: default-src 'self'; script-src 'self'; style-sr
             <span class="avatar" id="bar-avatar">US</span>
             <span class="mobilizer-id-text"><strong id="bar-name">Usuario</strong><span class="state-chip" id="bar-state">Cargando…</span></span>
           </span>
-          <button class="button secondary" id="identity-logout" type="button">Cerrar sesión</button>
+          <span class="mobilizer-actions"><button class="button secondary" id="registration-toggle" type="button" hidden aria-expanded="false" aria-controls="registration-link-card">Enlace de registro</button>
+          <button class="button secondary" id="identity-logout" type="button">Cerrar sesión</button></span>
         </div>
         <?php endif; ?>
         <section class="page-heading">
