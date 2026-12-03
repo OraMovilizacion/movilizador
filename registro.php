@@ -32,8 +32,12 @@ $version = static fn(string $file): string => $file . '?v=' . (is_file(__DIR__ .
         <input id="reg-phone" name="phone" type="tel" maxlength="20" autocomplete="tel" inputmode="tel" required>
         <label for="reg-email">Correo <small>(opcional)</small></label>
         <input id="reg-email" name="email" type="email" maxlength="190" autocomplete="email">
-        <label for="reg-municipality">Municipio</label>
-        <select id="reg-municipality" name="municipalityId" required></select>
+        <div id="reg-state-group" hidden>
+          <label for="reg-state">Estado</label>
+          <select id="reg-state" name="stateId"></select>
+        </div>
+        <label for="reg-municipality">Municipio <small id="reg-municipality-hint" hidden>(opcional)</small></label>
+        <select id="reg-municipality" name="municipalityId"></select>
         <label for="reg-parish">Parroquia <small>(opcional)</small></label>
         <select id="reg-parish" name="parishId"><option value="">Sin especificar</option></select>
         <label for="reg-password">Contraseña <small>(mínimo 8 caracteres)</small></label>

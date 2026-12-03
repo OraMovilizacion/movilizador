@@ -260,8 +260,8 @@ function referral_supported(PDO $pdo): bool
 {
     static $supported = null;
     if ($supported === null) {
-        $supported = $pdo->query("SHOW COLUMNS FROM usuarios LIKE 'referido_por_id'")->fetch() !== false
-            && $pdo->query("SHOW TABLES LIKE 'enlaces_registro'")->fetch() !== false;
+        $supported = $pdo->query("SHOW COLUMNS FROM usuarios LIKE 'autoregistro'")->fetch() !== false
+            && $pdo->query("SHOW COLUMNS FROM enlaces_registro LIKE 'organizacion_id'")->fetch() !== false;
     }
     return $supported;
 }
@@ -273,38 +273,135 @@ function registration_url(string $token): string
     return ($https ? 'https' : 'http') . '://' . (string) ($_SERVER['HTTP_HOST'] ?? 'localhost') . $directory . '/registro.php?t=' . $token;
 }
 
-/** Enlace del movilizador (lo crea si no existe). Solo para cuentas estadales o municipales activas. */
-function registration_link_for(PDO $pdo, int $leaderId, bool $reset = false): array
+/**
+ * Enlace de registro: de un movilizador (nacional, estadal o municipal) o general de una organización.
+ * Lo crea si no existe; con $reset genera uno nuevo e invalida el anterior.
+ */
+function registration_link_for(PDO $pdo, string $ownerType, int $ownerId, bool $reset = false): array
 {
-    $leaderStatement = $pdo->prepare(
-        'SELECT u.id, u.nombre, u.activo, u.rol, t.nivel FROM usuarios u ' .
-        'LEFT JOIN unidades_territoriales t ON t.id = u.unidad_territorial_id WHERE u.id = ?'
-    );
-    $leaderStatement->execute([$leaderId]);
-    $leader = $leaderStatement->fetch();
-    if (!$leader || $leader['rol'] !== 'responsable' || !in_array($leader['nivel'], ['estadal', 'municipal'], true)) {
-        respond(['error' => 'Solo los movilizadores estadales o municipales tienen enlace de registro.'], 403);
+    if ($ownerType === 'user') {
+        $leaderStatement = $pdo->prepare(
+            'SELECT u.id, u.nombre, u.rol, t.nivel FROM usuarios u ' .
+            'LEFT JOIN unidades_territoriales t ON t.id = u.unidad_territorial_id WHERE u.id = ?'
+        );
+        $leaderStatement->execute([$ownerId]);
+        $leader = $leaderStatement->fetch();
+        if (!$leader || $leader['rol'] !== 'responsable' || !in_array($leader['nivel'], ['nacional', 'estadal', 'municipal'], true)) {
+            respond(['error' => 'Solo los movilizadores nacionales, estadales o municipales tienen enlace de registro.'], 403);
+        }
+        $label = (string) $leader['nombre'];
+        $column = 'usuario_id';
+    } else {
+        $organizationStatement = $pdo->prepare('SELECT nombre FROM organizaciones WHERE id = ?');
+        $organizationStatement->execute([$ownerId]);
+        $label = $organizationStatement->fetchColumn();
+        if ($label === false) {
+            respond(['error' => 'La organización no existe.'], 404);
+        }
+        $label = (string) $label;
+        $column = 'organizacion_id';
     }
-    $linkStatement = $pdo->prepare('SELECT token, activo FROM enlaces_registro WHERE usuario_id = ?');
-    $linkStatement->execute([$leaderId]);
+    $linkStatement = $pdo->prepare("SELECT id, token FROM enlaces_registro WHERE $column = ?");
+    $linkStatement->execute([$ownerId]);
     $link = $linkStatement->fetch();
-    if (!$link || $reset) {
+    if (!$link) {
         $token = bin2hex(random_bytes(20));
-        $pdo->prepare(
-            'INSERT INTO enlaces_registro (usuario_id, token, activo) VALUES (?, ?, 1) ' .
-            'ON DUPLICATE KEY UPDATE token = VALUES(token), activo = 1, creado_en = NOW()'
-        )->execute([$leaderId, $token]);
+        $pdo->prepare("INSERT INTO enlaces_registro ($column, token, activo) VALUES (?, ?, 1)")->execute([$ownerId, $token]);
+    } elseif ($reset) {
+        $token = bin2hex(random_bytes(20));
+        $pdo->prepare('UPDATE enlaces_registro SET token = ?, activo = 1, creado_en = NOW() WHERE id = ?')->execute([$token, (int) $link['id']]);
     } else {
         $token = (string) $link['token'];
     }
     $team = $pdo->prepare(
-        'SELECT u.id, u.nombre, u.telefono, u.activo, u.creado_en, t.nombre AS unidad, t.nivel, pt.nombre AS municipio ' .
+        'SELECT u.id, u.nombre, u.telefono, u.activo, u.creado_en, ' .
+        "CASE t.nivel WHEN 'parroquial' THEN CONCAT_WS(', ', t.nombre, p1.nombre, p2.nombre) " .
+        "WHEN 'municipal' THEN CONCAT_WS(', ', t.nombre, p1.nombre) ELSE t.nombre END AS lugar " .
         'FROM usuarios u LEFT JOIN unidades_territoriales t ON t.id = u.unidad_territorial_id ' .
-        'LEFT JOIN unidades_territoriales pt ON pt.id = t.padre_id AND t.nivel = \'parroquial\' ' .
-        'WHERE u.referido_por_id = ? ORDER BY u.creado_en DESC, u.id DESC'
+        'LEFT JOIN unidades_territoriales p1 ON p1.id = t.padre_id ' .
+        'LEFT JOIN unidades_territoriales p2 ON p2.id = p1.padre_id ' .
+        ($ownerType === 'user'
+            ? 'WHERE u.referido_por_id = ? '
+            : 'WHERE u.autoregistro = 1 AND u.referido_por_id IS NULL AND u.organizacion_id = ? ') .
+        'ORDER BY u.creado_en DESC, u.id DESC'
     );
-    $team->execute([$leaderId]);
-    return ['link' => registration_url($token), 'leader' => $leader['nombre'], 'team' => $team->fetchAll()];
+    $team->execute([$ownerId]);
+    return ['link' => registration_url($token), 'leader' => $label, 'team' => $team->fetchAll()];
+}
+
+/** Datos del enlace público: quién invita, de qué organización y desde qué territorio se puede elegir. */
+function registration_scope(PDO $pdo, string $token): ?array
+{
+    if (!preg_match('/^[a-f0-9]{40}$/', $token)) {
+        return null;
+    }
+    $statement = $pdo->prepare(
+        'SELECT l.usuario_id, l.organizacion_id AS link_org, u.nombre AS leader_name, u.organizacion_id AS user_org, ' .
+        'u.unidad_territorial_id, t.nombre AS territorio, t.nivel, o.nombre AS organizacion ' .
+        'FROM enlaces_registro l LEFT JOIN usuarios u ON u.id = l.usuario_id ' .
+        'LEFT JOIN unidades_territoriales t ON t.id = u.unidad_territorial_id ' .
+        'LEFT JOIN organizaciones o ON o.id = COALESCE(l.organizacion_id, u.organizacion_id) ' .
+        "WHERE l.token = ? AND l.activo = 1 AND (l.usuario_id IS NULL OR (u.activo = 1 AND u.rol = 'responsable'))"
+    );
+    $statement->execute([$token]);
+    $row = $statement->fetch();
+    if (!$row) {
+        return null;
+    }
+    if ($row['usuario_id'] === null) {
+        return ['leaderId' => null, 'leaderName' => null, 'orgId' => (int) $row['link_org'], 'organization' => $row['organizacion'],
+            'level' => 'organizacion', 'rootId' => null, 'territory' => null];
+    }
+    if (!in_array($row['nivel'], ['nacional', 'estadal', 'municipal'], true) || $row['user_org'] === null) {
+        return null;
+    }
+    return ['leaderId' => (int) $row['usuario_id'], 'leaderName' => $row['leader_name'], 'orgId' => (int) $row['user_org'],
+        'organization' => $row['organizacion'], 'level' => $row['nivel'],
+        'rootId' => $row['nivel'] === 'nacional' ? null : (int) $row['unidad_territorial_id'], 'territory' => $row['territorio']];
+}
+
+/** Primer nivel que ve quien se registra: estados (enlace nacional o de organización) o municipios. */
+function registration_first_level(PDO $pdo, array $scope): array
+{
+    if ($scope['level'] === 'nacional' || $scope['level'] === 'organizacion') {
+        return $pdo->query("SELECT id, nombre FROM unidades_territoriales WHERE nivel = 'estadal' AND activo = 1 ORDER BY nombre")->fetchAll();
+    }
+    $statement = $pdo->prepare(
+        $scope['level'] === 'estadal'
+            ? "SELECT id, nombre FROM unidades_territoriales WHERE padre_id = ? AND nivel = 'municipal' AND activo = 1 ORDER BY nombre"
+            : "SELECT id, nombre FROM unidades_territoriales WHERE id = ? AND nivel = 'municipal' AND activo = 1"
+    );
+    $statement->execute([$scope['rootId']]);
+    return $statement->fetchAll();
+}
+
+/** Hijos de una unidad (municipios de un estado o parroquias de un municipio), solo si caen dentro del alcance del enlace. */
+function registration_children(PDO $pdo, array $scope, int $parentId): array
+{
+    $parentStatement = $pdo->prepare('SELECT id, nivel, padre_id FROM unidades_territoriales WHERE id = ? AND activo = 1');
+    $parentStatement->execute([$parentId]);
+    $parent = $parentStatement->fetch();
+    if (!$parent) {
+        return [];
+    }
+    $open = $scope['level'] === 'nacional' || $scope['level'] === 'organizacion';
+    if ($parent['nivel'] === 'estadal') {
+        $allowed = $open || ($scope['level'] === 'estadal' && (int) $parent['id'] === (int) $scope['rootId']);
+        $childLevel = 'municipal';
+    } elseif ($parent['nivel'] === 'municipal') {
+        $allowed = $open
+            || ($scope['level'] === 'estadal' && (int) $parent['padre_id'] === (int) $scope['rootId'])
+            || ($scope['level'] === 'municipal' && (int) $parent['id'] === (int) $scope['rootId']);
+        $childLevel = 'parroquial';
+    } else {
+        return [];
+    }
+    if (!$allowed) {
+        return [];
+    }
+    $children = $pdo->prepare('SELECT id, nombre FROM unidades_territoriales WHERE padre_id = ? AND nivel = ? AND activo = 1 ORDER BY nombre');
+    $children->execute([$parentId, $childLevel]);
+    return $children->fetchAll();
 }
 
 function require_assignment_access(PDO $pdo, array $user, int $assignmentId, string $message): array
@@ -403,46 +500,30 @@ try {
         if (!referral_supported($pdo)) {
             respond(['error' => 'El registro por enlace aún no está habilitado.'], 404);
         }
-        $token = (string) ($_GET['t'] ?? '');
-        if (!preg_match('/^[a-f0-9]{40}$/', $token)) {
-            respond(['error' => 'El enlace de registro no es válido.'], 404);
-        }
-        $statement = $pdo->prepare(
-            'SELECT u.id, u.nombre, u.organizacion_id, u.unidad_territorial_id, o.nombre AS organizacion, ' .
-            't.nombre AS territorio, t.nivel FROM enlaces_registro l ' .
-            'JOIN usuarios u ON u.id = l.usuario_id AND u.activo = 1 AND u.rol = \'responsable\' ' .
-            'JOIN unidades_territoriales t ON t.id = u.unidad_territorial_id ' .
-            'LEFT JOIN organizaciones o ON o.id = u.organizacion_id WHERE l.token = ? AND l.activo = 1'
-        );
-        $statement->execute([$token]);
-        $leader = $statement->fetch();
-        if (!$leader || !in_array($leader['nivel'], ['estadal', 'municipal'], true)) {
+        $scope = registration_scope($pdo, (string) ($_GET['t'] ?? ''));
+        if ($scope === null) {
             respond(['error' => 'Este enlace ya no está disponible. Pide uno nuevo a tu movilizador.'], 404);
         }
-        $unitId = (int) $leader['unidad_territorial_id'];
-        $municipalities = $pdo->prepare(
-            $leader['nivel'] === 'estadal'
-                ? "SELECT id, nombre FROM unidades_territoriales WHERE padre_id = ? AND nivel = 'municipal' AND activo = 1 ORDER BY nombre"
-                : "SELECT id, nombre FROM unidades_territoriales WHERE id = ? AND nivel = 'municipal' AND activo = 1"
-        );
-        $municipalities->execute([$unitId]);
-        $rows = $municipalities->fetchAll();
-        $parishQuery = $pdo->prepare(
-            "SELECT id, nombre FROM unidades_territoriales WHERE padre_id = ? AND nivel = 'parroquial' AND activo = 1 ORDER BY nombre"
-        );
-        foreach ($rows as &$row) {
-            $parishQuery->execute([(int) $row['id']]);
-            $row['parroquias'] = $parishQuery->fetchAll();
-        }
-        unset($row);
         respond([
-            'leader' => $leader['nombre'],
-            'organization' => $leader['organizacion'],
-            'territory' => $leader['territorio'],
-            'level' => $leader['nivel'],
-            'municipalities' => $rows,
+            'leader' => $scope['leaderName'],
+            'organization' => $scope['organization'],
+            'territory' => $scope['territory'],
+            'level' => $scope['level'],
+            'options' => registration_first_level($pdo, $scope),
             'csrf' => csrf_token()
         ]);
+    }
+
+    if ($action === 'registration-places' && $method === 'GET') {
+        if (!referral_supported($pdo)) {
+            respond(['error' => 'El registro por enlace aún no está habilitado.'], 404);
+        }
+        $scope = registration_scope($pdo, (string) ($_GET['t'] ?? ''));
+        $parentId = filter_var($_GET['parent'] ?? null, FILTER_VALIDATE_INT);
+        if ($scope === null || $parentId === false || $parentId === null || $parentId < 1) {
+            respond(['items' => []]);
+        }
+        respond(['items' => registration_children($pdo, $scope, $parentId)]);
     }
 
     if ($action === 'registration-submit' && $method === 'POST') {
@@ -467,54 +548,71 @@ try {
             'ON DUPLICATE KEY UPDATE intentos = VALUES(intentos), inicio_ventana = VALUES(inicio_ventana)'
         )->execute([$limitKey, $tries + 1, $windowOpen ? $limit['inicio_ventana'] : $nowTime->format('Y-m-d H:i:s')]);
 
-        $token = (string) ($data['token'] ?? '');
         $name = trim((string) ($data['name'] ?? ''));
         $phone = normalize_phone((string) ($data['phone'] ?? ''));
         $email = strtolower(trim((string) ($data['email'] ?? '')));
         $password = (string) ($data['password'] ?? '');
-        $municipalityId = filter_var($data['municipalityId'] ?? null, FILTER_VALIDATE_INT);
-        $parishRaw = $data['parishId'] ?? null;
-        $parishId = ($parishRaw === null || $parishRaw === '') ? null : filter_var($parishRaw, FILTER_VALIDATE_INT);
-        if (!preg_match('/^[a-f0-9]{40}$/', $token) || ($data['website'] ?? '') !== '') {
-            respond(['error' => 'El enlace de registro no es válido.'], 404);
+        $intOrNull = static function ($value) {
+            return ($value === null || $value === '') ? null : filter_var($value, FILTER_VALIDATE_INT);
+        };
+        $stateId = $intOrNull($data['stateId'] ?? null);
+        $municipalityId = $intOrNull($data['municipalityId'] ?? null);
+        $parishId = $intOrNull($data['parishId'] ?? null);
+        $scope = registration_scope($pdo, (string) ($data['token'] ?? ''));
+        if ($scope === null || ($data['website'] ?? '') !== '') {
+            respond(['error' => 'Este enlace ya no está disponible. Pide uno nuevo a tu movilizador.'], 404);
         }
         if ($name === '' || mb_strlen($name) > 140 || $phone === '' || strlen($phone) > 20 ||
             ($email !== '' && (!filter_var($email, FILTER_VALIDATE_EMAIL) || mb_strlen($email) > 190)) ||
             strlen($password) < 8 || strlen($password) > 1024 ||
-            $municipalityId === false || $municipalityId === null || $municipalityId < 1 ||
-            $parishId === false || ($parishId !== null && $parishId < 1)) {
-            respond(['error' => 'Completa nombre, teléfono, municipio y una contraseña de al menos 8 caracteres.'], 422);
+            $stateId === false || $municipalityId === false || $parishId === false) {
+            respond(['error' => 'Completa nombre, teléfono, tu ubicación y una contraseña de al menos 8 caracteres.'], 422);
         }
-        $leaderStatement = $pdo->prepare(
-            'SELECT u.id, u.organizacion_id, u.unidad_territorial_id, t.nivel FROM enlaces_registro l ' .
-            'JOIN usuarios u ON u.id = l.usuario_id AND u.activo = 1 AND u.rol = \'responsable\' ' .
-            'JOIN unidades_territoriales t ON t.id = u.unidad_territorial_id WHERE l.token = ? AND l.activo = 1'
-        );
-        $leaderStatement->execute([$token]);
-        $leader = $leaderStatement->fetch();
-        if (!$leader || !in_array($leader['nivel'], ['estadal', 'municipal'], true)) {
-            respond(['error' => 'Este enlace ya no está disponible. Pide uno nuevo a tu movilizador.'], 404);
-        }
-        // El municipio debe estar dentro del territorio del movilizador que invita.
-        $municipalityStatement = $pdo->prepare(
-            $leader['nivel'] === 'estadal'
-                ? "SELECT id FROM unidades_territoriales WHERE id = ? AND padre_id = ? AND nivel = 'municipal' AND activo = 1"
-                : "SELECT id FROM unidades_territoriales WHERE id = ? AND id = ? AND nivel = 'municipal' AND activo = 1"
-        );
-        $municipalityStatement->execute([$municipalityId, (int) $leader['unidad_territorial_id']]);
-        if (!$municipalityStatement->fetchColumn()) {
-            respond(['error' => 'Selecciona un municipio de la lista.'], 422);
-        }
-        $unitId = $municipalityId;
-        if ($parishId !== null) {
-            $parishStatement = $pdo->prepare(
-                "SELECT id FROM unidades_territoriales WHERE id = ? AND padre_id = ? AND nivel = 'parroquial' AND activo = 1"
+        // Se valida toda la cadena estado → municipio → parroquia contra el alcance del enlace.
+        $open = $scope['level'] === 'nacional' || $scope['level'] === 'organizacion';
+        $unit = static function (PDO $pdo, ?int $id, string $level): ?array {
+            if ($id === null) {
+                return null;
+            }
+            $statement = $pdo->prepare('SELECT id, padre_id FROM unidades_territoriales WHERE id = ? AND nivel = ? AND activo = 1');
+            $statement->execute([$id, $level]);
+            return $statement->fetch() ?: null;
+        };
+        $invalid = static fn() => respond(['error' => 'Revisa tu ubicación: elige de las listas.'], 422);
+        $unitId = null;
+        if ($open) {
+            $state = $unit($pdo, $stateId, 'estadal');
+            if ($state === null) {
+                respond(['error' => 'Selecciona tu estado.'], 422);
+            }
+            $unitId = (int) $state['id'];
+            if ($municipalityId !== null) {
+                $municipality = $unit($pdo, $municipalityId, 'municipal');
+                if ($municipality === null || (int) $municipality['padre_id'] !== $unitId) {
+                    $invalid();
+                }
+                $unitId = (int) $municipality['id'];
+            }
+        } else {
+            if ($municipalityId === null) {
+                respond(['error' => 'Selecciona tu municipio.'], 422);
+            }
+            $municipality = $unit($pdo, $municipalityId, 'municipal');
+            $inside = $municipality !== null && (
+                ($scope['level'] === 'estadal' && (int) $municipality['padre_id'] === (int) $scope['rootId']) ||
+                ($scope['level'] === 'municipal' && (int) $municipality['id'] === (int) $scope['rootId'])
             );
-            $parishStatement->execute([$parishId, $municipalityId]);
-            if (!$parishStatement->fetchColumn()) {
+            if (!$inside) {
+                respond(['error' => 'Selecciona un municipio de la lista.'], 422);
+            }
+            $unitId = (int) $municipality['id'];
+        }
+        if ($parishId !== null) {
+            $parish = $unit($pdo, $parishId, 'parroquial');
+            if ($municipalityId === null || $parish === null || (int) $parish['padre_id'] !== (int) $municipalityId) {
                 respond(['error' => 'La parroquia no pertenece al municipio elegido.'], 422);
             }
-            $unitId = $parishId;
+            $unitId = (int) $parish['id'];
         }
         $duplicatePhone = $pdo->prepare('SELECT id FROM usuarios WHERE telefono = ? LIMIT 1');
         $duplicatePhone->execute([$phone]);
@@ -529,11 +627,11 @@ try {
             }
         }
         $pdo->prepare(
-            "INSERT INTO usuarios (nombre, correo, telefono, password_hash, rol, unidad_territorial_id, organizacion_id, referido_por_id, activo) " .
-            "VALUES (?, ?, ?, ?, 'responsable', ?, ?, ?, 1)"
+            "INSERT INTO usuarios (nombre, correo, telefono, password_hash, rol, unidad_territorial_id, organizacion_id, referido_por_id, autoregistro, activo) " .
+            "VALUES (?, ?, ?, ?, 'responsable', ?, ?, ?, 1, 1)"
         )->execute([
             $name, $email !== '' ? $email : null, $phone, password_hash($password, PASSWORD_DEFAULT),
-            $unitId, $leader['organizacion_id'], (int) $leader['id']
+            $unitId, $scope['orgId'], $scope['leaderId']
         ]);
         respond(['message' => 'Registro completado. Ya puedes entrar al portal con tu teléfono y contraseña.'], 201);
     }
@@ -541,22 +639,28 @@ try {
     if ($action === 'registration-link' && ($method === 'GET' || $method === 'POST')) {
         $caller = require_user();
         if (!referral_supported($pdo)) {
-            respond(['error' => 'Falta ejecutar la migración 20261207_registro_por_enlace.sql en la base de datos.'], 409);
+            respond(['error' => 'Falta ejecutar las migraciones 20261207_registro_por_enlace.sql y 20261208_registro_general.sql en la base de datos.'], 409);
         }
         $reset = $method === 'POST';
         if ($reset) {
             require_csrf();
         }
-        $leaderId = (int) $caller['id'];
+        $ownerType = 'user';
+        $ownerId = (int) $caller['id'];
         if ($caller['role'] === 'admin') {
             require_module($caller, 'structure');
+            $orgId = filter_var($_GET['orgId'] ?? null, FILTER_VALIDATE_INT);
             $requested = filter_var($_GET['userId'] ?? null, FILTER_VALIDATE_INT);
-            if ($requested === false || $requested === null || $requested < 1) {
-                respond(['error' => 'Indica el movilizador.'], 422);
+            if ($orgId !== false && $orgId !== null && $orgId > 0) {
+                $ownerType = 'org';
+                $ownerId = $orgId;
+            } elseif ($requested !== false && $requested !== null && $requested > 0) {
+                $ownerId = $requested;
+            } else {
+                respond(['error' => 'Indica el movilizador o la organización.'], 422);
             }
-            $leaderId = $requested;
         }
-        respond(registration_link_for($pdo, $leaderId, $reset));
+        respond(registration_link_for($pdo, $ownerType, $ownerId, $reset));
     }
 
     if ($action === 'session' && $method === 'GET') {
@@ -897,12 +1001,12 @@ try {
             'SELECT id AS usuario_id, nombre AS usuario_nombre, telefono AS usuario_telefono, ' .
             'correo AS usuario_correo, activo AS usuario_activo, unidad_territorial_id, organizacion_id ' .
             'FROM usuarios WHERE rol = \'responsable\' AND unidad_territorial_id IS NOT NULL' .
-            (referral_supported($pdo) ? ' AND referido_por_id IS NULL' : '')
+            (referral_supported($pdo) ? ' AND autoregistro = 0' : '')
         )->fetchAll();
         $referred = referral_supported($pdo) ? $pdo->query(
             'SELECT id AS usuario_id, nombre AS usuario_nombre, telefono AS usuario_telefono, activo AS usuario_activo, ' .
             'unidad_territorial_id, organizacion_id, referido_por_id FROM usuarios ' .
-            'WHERE rol = \'responsable\' AND referido_por_id IS NOT NULL ORDER BY nombre'
+            'WHERE rol = \'responsable\' AND autoregistro = 1 ORDER BY nombre'
         )->fetchAll() : [];
         $members = $pdo->query(
             'SELECT id AS usuario_id, nombre AS usuario_nombre, telefono AS usuario_telefono, ' .
@@ -1074,7 +1178,7 @@ try {
             respond(['error' => 'Ese teléfono ya está asignado a otra cuenta.'], 409);
         }
         $duplicateUnit = $pdo->prepare(
-            "SELECT id FROM usuarios WHERE unidad_territorial_id = ? AND organizacion_id = ? AND rol = 'responsable' " . (referral_supported($pdo) ? 'AND referido_por_id IS NULL ' : '') . "AND (? IS NULL OR id <> ?) LIMIT 1"
+            "SELECT id FROM usuarios WHERE unidad_territorial_id = ? AND organizacion_id = ? AND rol = 'responsable' " . (referral_supported($pdo) ? 'AND autoregistro = 0 ' : '') . "AND (? IS NULL OR id <> ?) LIMIT 1"
         );
         $duplicateUnit->execute([$territoryId, $organizationId, $userId, $userId]);
         if ($territoryId !== null && $duplicateUnit->fetchColumn()) {

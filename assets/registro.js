@@ -4,11 +4,14 @@
   var lead = document.getElementById("reg-lead");
   var form = document.getElementById("reg-form");
   var message = document.getElementById("reg-message");
+  var stateGroup = document.getElementById("reg-state-group");
+  var stateSelect = document.getElementById("reg-state");
   var municipality = document.getElementById("reg-municipality");
+  var municipalityHint = document.getElementById("reg-municipality-hint");
   var parish = document.getElementById("reg-parish");
   var submit = document.getElementById("reg-submit");
   var csrf = "";
-  var municipalities = [];
+  var openScope = false; // enlace nacional o de organización: se elige también el estado
 
   function option(value, text) {
     var item = document.createElement("option");
@@ -17,13 +20,18 @@
     return item;
   }
 
-  function fillParishes() {
-    parish.innerHTML = "";
-    parish.appendChild(option("", "Sin especificar"));
-    var selected = municipalities.filter(function (item) { return String(item.id) === municipality.value; })[0];
-    ((selected && selected.parroquias) || []).forEach(function (item) {
-      parish.appendChild(option(String(item.id), item.nombre));
-    });
+  function fill(select, items, placeholder) {
+    select.innerHTML = "";
+    if (placeholder) select.appendChild(option("", placeholder));
+    items.forEach(function (item) { select.appendChild(option(String(item.id), item.nombre)); });
+  }
+
+  function places(parentId) {
+    if (!parentId) return Promise.resolve([]);
+    return fetch("api.php?action=registration-places&t=" + encodeURIComponent(token) + "&parent=" + encodeURIComponent(parentId), { credentials: "same-origin" })
+      .then(function (response) { return response.json(); })
+      .then(function (body) { return body.items || []; })
+      .catch(function () { return []; });
   }
 
   function fail(text) {
@@ -45,18 +53,32 @@
     })
     .then(function (info) {
       csrf = info.csrf;
-      municipalities = info.municipalities || [];
-      lead.textContent = "Te registras con " + info.leader + (info.organization ? " (" + info.organization + ")" : "") +
-        " · " + (info.level === "estadal" ? "Estado " : "Municipio ") + info.territory + ". Elige tu municipio y, si lo sabes, tu parroquia.";
-      municipality.innerHTML = "";
-      if (municipalities.length !== 1) municipality.appendChild(option("", "Selecciona un municipio"));
-      municipalities.forEach(function (item) { municipality.appendChild(option(String(item.id), item.nombre)); });
-      fillParishes();
+      openScope = info.level === "nacional" || info.level === "organizacion";
+      var who = info.leader ? "con " + info.leader + (info.organization ? " (" + info.organization + ")" : "") : "en " + (info.organization || "la organización");
+      var where = info.level === "estadal" ? " · Estado " + info.territory : info.level === "municipal" ? " · Municipio " + info.territory : "";
+      lead.textContent = "Te registras " + who + where + ". " + (openScope ? "Elige tu estado y, si lo sabes, tu municipio y parroquia." : "Elige tu municipio y, si lo sabes, tu parroquia.");
+      if (openScope) {
+        stateGroup.hidden = false;
+        municipalityHint.hidden = false;
+        fill(stateSelect, info.options, "Selecciona un estado");
+        fill(municipality, [], "Sin especificar");
+      } else {
+        fill(municipality, info.options, info.options.length === 1 ? null : "Selecciona un municipio");
+        if (info.options.length === 1) municipality.dispatchEvent(new Event("change"));
+      }
+      fill(parish, [], "Sin especificar");
       form.hidden = false;
     })
     .catch(function (error) { fail(error.message); });
 
-  municipality.addEventListener("change", fillParishes);
+  stateSelect.addEventListener("change", function () {
+    fill(parish, [], "Sin especificar");
+    places(stateSelect.value).then(function (items) { fill(municipality, items, "Sin especificar"); });
+  });
+
+  municipality.addEventListener("change", function () {
+    places(municipality.value).then(function (items) { fill(parish, items, "Sin especificar"); });
+  });
 
   form.addEventListener("submit", function (event) {
     event.preventDefault();
@@ -67,12 +89,13 @@
       phone: form.elements.phone.value,
       email: form.elements.email.value,
       password: form.elements.password.value,
+      stateId: openScope ? stateSelect.value : "",
       municipalityId: municipality.value,
       parishId: parish.value,
       website: form.elements.website.value
     };
-    if (!data.name.trim() || !data.phone.trim() || !data.municipalityId || data.password.length < 8) {
-      message.textContent = "Completa nombre, teléfono, municipio y una contraseña de al menos 8 caracteres.";
+    if (!data.name.trim() || !data.phone.trim() || (openScope ? !data.stateId : !data.municipalityId) || data.password.length < 8) {
+      message.textContent = "Completa nombre, teléfono, " + (openScope ? "estado" : "municipio") + " y una contraseña de al menos 8 caracteres.";
       return;
     }
     submit.disabled = true;

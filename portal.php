@@ -178,7 +178,7 @@ header("Content-Security-Policy: default-src 'self'; script-src 'self'; style-sr
         <?php if (!$adminPanel): ?>
         <section class="section registration-card" id="registration-link-card" hidden>
           <h2>Enlace para registrar a tus movilizadores</h2>
-          <p class="subtle">Compártelo para que las personas de tu estado se registren y elijan su municipio o parroquia. Lo que movilicen aparecerá en las estadísticas de ese municipio.</p>
+          <p class="subtle">Compártelo para que las personas se registren y elijan su estado, municipio o parroquia (según tu alcance). Lo que movilicen aparecerá en las estadísticas de ese municipio.</p>
           <div class="registration-row">
             <input id="registration-link-url" type="text" readonly aria-label="Enlace de registro">
             <button class="button primary" type="button" data-reg-copy>Copiar</button>
