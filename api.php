@@ -1419,6 +1419,114 @@ try {
         }
     }
 
+    if ($action === 'list-photos-zip' && $method === 'GET') {
+        require_admin($user);
+        require_module($user, 'reports');
+        if (!class_exists('ZipArchive')) {
+            respond(['error' => 'Este servidor no tiene habilitada la extensión ZIP de PHP.'], 501);
+        }
+        $eventId = filter_var($_GET['id'] ?? null, FILTER_VALIDATE_INT);
+        if ($eventId === false || $eventId === null || $eventId < 1) {
+            respond(['error' => 'La movilización solicitada no es válida.'], 422);
+        }
+        $onlyPending = ($_GET['all'] ?? '') !== '1';
+        $eventQuery = $pdo->prepare('SELECT nombre FROM movilizaciones WHERE id = ?');
+        $eventQuery->execute([$eventId]);
+        $eventName = $eventQuery->fetchColumn();
+        if ($eventName === false) {
+            respond(['error' => 'La movilización ya no existe.'], 404);
+        }
+        $zoneState = $zonePlace = false;
+        try {
+            $zoneState = $pdo->query("SHOW COLUMNS FROM movilizacion_entes LIKE 'zona_estado'")->fetch() !== false;
+            $zonePlace = $pdo->query("SHOW COLUMNS FROM movilizacion_entes LIKE 'zona_parroquia'")->fetch() !== false
+                && $pdo->query("SHOW COLUMNS FROM movilizacion_entes LIKE 'zona_municipio'")->fetch() !== false;
+        } catch (PDOException $exception) {
+            $zoneState = $zonePlace = false;
+        }
+        $photoQuery = $pdo->prepare(
+            'SELECT fa.id, fa.movilizacion_ente_id, fa.ruta_archivo, e.nombre AS ente, u.nombre AS responsable, ' .
+            'o.nombre AS organizacion, me.personas_asistentes, me.personas_planificadas, ' .
+            ($zoneState ? 'COALESCE(me.zona_estado, ' : '(') .
+            "CASE ut.nivel WHEN 'estadal' THEN ut.nombre WHEN 'municipal' THEN up.nombre WHEN 'parroquial' THEN upp.nombre END) AS estado, " .
+            ($zonePlace ? 'COALESCE(me.zona_municipio, ' : '(') .
+            "CASE ut.nivel WHEN 'municipal' THEN ut.nombre WHEN 'parroquial' THEN up.nombre END) AS municipio, " .
+            ($zonePlace ? 'COALESCE(me.zona_parroquia, ' : '(') .
+            "CASE ut.nivel WHEN 'parroquial' THEN ut.nombre END) AS parroquia " .
+            'FROM fotos_asistencia fa JOIN movilizacion_entes me ON me.id = fa.movilizacion_ente_id ' .
+            'JOIN entes e ON e.id = me.ente_id ' .
+            'LEFT JOIN usuarios u ON u.id = me.responsable_usuario_id ' .
+            'LEFT JOIN organizaciones o ON o.id = u.organizacion_id ' .
+            'LEFT JOIN unidades_territoriales ut ON ut.id = u.unidad_territorial_id ' .
+            'LEFT JOIN unidades_territoriales up ON up.id = ut.padre_id ' .
+            'LEFT JOIN unidades_territoriales upp ON upp.id = up.padre_id ' .
+            "WHERE me.movilizacion_id = ? AND fa.tipo = 'lista' " .
+            ($onlyPending ? 'AND NOT EXISTS (SELECT 1 FROM asistentes a WHERE a.movilizacion_ente_id = me.id) ' : '') .
+            'ORDER BY me.id, fa.id'
+        );
+        $photoQuery->execute([$eventId]);
+        $photoRows = $photoQuery->fetchAll();
+        if (!$photoRows) {
+            respond(['error' => $onlyPending
+                ? 'No hay fotos de listas pendientes de transcribir en esta movilización.'
+                : 'Esta movilización no tiene fotos de listas.'], 404);
+        }
+        $zipPath = tempnam(sys_get_temp_dir(), 'listas');
+        $zip = new ZipArchive();
+        if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+            respond(['error' => 'No se pudo preparar el archivo ZIP.'], 500);
+        }
+        $slug = static function (string $text): string {
+            $text = iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $text) ?: $text;
+            $text = strtolower(trim((string) preg_replace('/[^A-Za-z0-9]+/', '-', $text), '-'));
+            return $text === '' ? 'sin-nombre' : substr($text, 0, 40);
+        };
+        $csvEscape = static fn($value) => '"' . str_replace('"', '""', (string) $value) . '"';
+        $csv = "\xEF\xBB\xBF" . "archivo,registro_id,movilizador,organizacion,estado,municipio,parroquia,personas_reportadas,personas_planificadas\r\n";
+        $perEntry = [];
+        $added = 0;
+        foreach ($photoRows as $row) {
+            $stored = (string) $row['ruta_archivo'];
+            $prefix = 'uploads/attendance/';
+            $fileName = str_starts_with($stored, $prefix) ? substr($stored, strlen($prefix)) : '';
+            if ($fileName === '' || basename($fileName) !== $fileName || str_contains($fileName, '\\')) {
+                continue;
+            }
+            $fullPath = __DIR__ . DIRECTORY_SEPARATOR . 'uploads' . DIRECTORY_SEPARATOR . 'attendance' . DIRECTORY_SEPARATOR . $fileName;
+            if (!is_file($fullPath)) {
+                continue;
+            }
+            $entryId = (int) $row['movilizacion_ente_id'];
+            $perEntry[$entryId] = ($perEntry[$entryId] ?? 0) + 1;
+            $who = $row['responsable'] ?: $row['ente'];
+            $extension = strtolower(pathinfo($fileName, PATHINFO_EXTENSION)) ?: 'jpg';
+            $zipName = sprintf('R%d_%s_%d.%s', $entryId, $slug((string) $who), $perEntry[$entryId], $extension);
+            if (!$zip->addFile($fullPath, $zipName)) {
+                continue;
+            }
+            $added++;
+            $csv .= implode(',', array_map($csvEscape, [
+                $zipName, $entryId, $who, $row['organizacion'], $row['estado'], $row['municipio'], $row['parroquia'],
+                $row['personas_asistentes'], $row['personas_planificadas']
+            ])) . "\r\n";
+        }
+        if ($added === 0) {
+            $zip->close();
+            @unlink($zipPath);
+            respond(['error' => 'Las fotos de las listas no están en el servidor (carpeta uploads/attendance).'], 404);
+        }
+        $zip->addFromString('indice.csv', $csv);
+        $zip->close();
+        $downloadName = 'listas_' . $slug((string) $eventName) . '_' . date('Ymd') . '.zip';
+        header('Content-Type: application/zip');
+        header('Content-Disposition: attachment; filename="' . $downloadName . '"');
+        header('Content-Length: ' . filesize($zipPath));
+        header('Cache-Control: no-store');
+        readfile($zipPath);
+        @unlink($zipPath);
+        exit;
+    }
+
     if (($action === 'event-close' || $action === 'event-reopen') && $method === 'POST') {
         require_admin($user);
         require_module($user, 'events');
