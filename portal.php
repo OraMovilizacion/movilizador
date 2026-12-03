@@ -173,6 +173,19 @@ header("Content-Security-Policy: default-src 'self'; script-src 'self'; style-sr
         <?php endif; ?>
         <div id="events-view" data-page="events" <?= $adminPanel ? 'hidden' : '' ?>>
         <div class="notice warning" id="events-notice" role="status" hidden></div>
+        <?php if (!$adminPanel): ?>
+        <section class="section registration-card" id="registration-link-card" hidden>
+          <h2>Enlace para registrar a tus movilizadores</h2>
+          <p class="subtle">Compártelo para que las personas de tu estado se registren y elijan su municipio o parroquia. Lo que movilicen aparecerá en las estadísticas de ese municipio.</p>
+          <div class="registration-row">
+            <input id="registration-link-url" type="text" readonly aria-label="Enlace de registro">
+            <button class="button primary" type="button" data-reg-copy>Copiar</button>
+            <button class="button secondary" type="button" data-reg-share>WhatsApp</button>
+            <button class="button secondary" type="button" data-reg-reset>Nuevo enlace</button>
+          </div>
+          <div id="registration-team" class="registration-team"></div>
+        </section>
+        <?php endif; ?>
         <section class="section">
           <div class="section-heading"><div><p><?= $adminPanel ? 'Abre una actividad para revisar registros territoriales y tracking.' : 'Todas las movilizaciones están disponibles para los movilizadores registrados.' ?></p></div><input id="event-search" class="search-input" type="search" placeholder="Buscar movilización…" aria-label="Buscar movilización"></div>
           <div id="events-list" class="event-grid"></div>
