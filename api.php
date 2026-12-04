@@ -1737,6 +1737,14 @@ try {
         } catch (PDOException $exception) {
             // Columnas aún no creadas: se usan solo los datos de cada registro.
         }
+        // Resumen de transporte del evento por tipo (migración 20261209): opcional
+        try {
+            $transportQuery = $pdo->prepare('SELECT transporte_json FROM movilizaciones WHERE id = ?');
+            $transportQuery->execute([$eventId]);
+            $event = array_merge($event, $transportQuery->fetch() ?: []);
+        } catch (PDOException $exception) {
+            // Columna aún no creada: se usan solo los datos de cada registro.
+        }
         $zoneColumn = false;
         try {
             $zoneColumn = (bool) $pdo->query("SHOW COLUMNS FROM movilizacion_entes LIKE 'zona_estado'")->fetch();
